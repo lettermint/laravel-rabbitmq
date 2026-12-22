@@ -8,6 +8,7 @@ use Lettermint\RabbitMQ\Exceptions\ConnectionException;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Connection\AbstractConnection;
 use PhpAmqpLib\Exception\AMQPIOException;
+use PhpAmqpLib\Exception\AMQPTimeoutException;
 
 beforeEach(function () {
     $this->mockConnection = mockAMQPConnection(true);
@@ -423,12 +424,14 @@ test('gets connection by name', function () {
     expect($connection)->toBe($this->mockConnection);
 });
 
-test('wraps connection exception when channel creation fails', function () {
-    $this->connectionManager->shouldReceive('connection')
-        ->andThrow(new AMQPIOException('Connection failed'));
+test('wraps library exceptions when channel creation fails', function (Exception $exception) {
+    $this->mockConnection->shouldReceive('channel')->andThrow($exception);
 
     $channelManager = new ChannelManager($this->connectionManager);
 
     expect(fn () => $channelManager->channel())
         ->toThrow(ConnectionException::class, 'Failed to create RabbitMQ channel');
-});
+})->with([
+    'connection failure' => fn () => new AMQPIOException('Connection failed'),
+    'timeout' => fn () => new AMQPTimeoutException('The connection timed out'),
+]);

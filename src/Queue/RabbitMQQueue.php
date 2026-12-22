@@ -17,6 +17,7 @@ use Lettermint\RabbitMQ\Contracts\HasPriority;
 use Lettermint\RabbitMQ\Contracts\HasRoutingKey;
 use Lettermint\RabbitMQ\Events\MessagePublished;
 use Lettermint\RabbitMQ\Events\MessagePublishFailed;
+use Lettermint\RabbitMQ\Exceptions\BulkPublishException;
 use Lettermint\RabbitMQ\Exceptions\ConnectionException;
 use Lettermint\RabbitMQ\Exceptions\PublishException;
 use Lettermint\RabbitMQ\Support\ExceptionReporter;
@@ -35,6 +36,9 @@ use Throwable;
 
 final class RabbitMQQueue extends Queue implements QueueContract
 {
+    /** Messages written before their confirmations are read. A larger group could fill the socket buffers. */
+    private const CONFIRM_GROUP_SIZE = 500;
+
     /** @var array<string, mixed> */
     protected $config;
 
@@ -239,25 +243,95 @@ final class RabbitMQQueue extends Queue implements QueueContract
     }
 
     /**
-     * Publish jobs in order. A failure can occur after earlier jobs are confirmed.
+     * Publish jobs in order and wait for their confirmations together.
+     *
+     * @param  array<array-key, object|string>  $jobs
+     * @param  mixed  $data
+     * @param  string|null  $queue
+     *
+     * @throws BulkPublishException when at least one job is not confirmed
+     */
+    public function bulk($jobs, $data = '', $queue = null): void
+    {
+        $this->publishJobs((array) $jobs, $data, $queue);
+    }
+
+    /**
+     * Publish jobs like bulk() and return their IDs.
      *
      * @param  array<object|string>  $jobs
      * @return array<array{status: string, job: string, id: string}>
+     *
+     * @throws BulkPublishException when at least one job is not confirmed
      */
     public function pushBatch(array $jobs, ?string $queue = null): array
     {
+        $ids = $this->publishJobs($jobs, '', $queue);
         $results = [];
 
-        foreach ($jobs as $job) {
-            $id = (string) $this->push($job, '', $queue);
+        foreach ($jobs as $key => $job) {
             $results[] = [
                 'status' => 'confirmed',
                 'job' => is_object($job) ? $job::class : $job,
-                'id' => $id,
+                'id' => (string) $ids[$key],
             ];
         }
 
         return $results;
+    }
+
+    /**
+     * @param  array<array-key, object|string>  $jobs
+     * @return array<array-key, mixed>
+     */
+    private function publishJobs(array $jobs, mixed $data, ?string $queue): array
+    {
+        $ids = [];
+        $publishes = [];
+        $bulk = new class
+        {
+            public bool $open = true;
+        };
+
+        foreach ($jobs as $key => $job) {
+            $ids[$key] = $this->enqueueUsing(
+                $job,
+                $this->createPayload($job, $this->getQueue($queue), $data),
+                $queue,
+                null,
+                function (string $payload, ?string $queue) use ($key, $job, $bulk, &$publishes): mixed {
+                    $priority = $this->getJobPriority($job);
+
+                    // A job that waits for a database commit gets here after the others were published.
+                    if (! $bulk->open) {
+                        return $this->pushRaw($payload, $queue, ['priority' => $priority]);
+                    }
+
+                    $definition = $this->registry->queue($this->getQueue($queue));
+                    [$exchange, $routingKey] = $this->route($definition, $payload);
+                    $publishes[$key] = new PendingPublish($definition, $exchange, $routingKey, $this->buildMessage($payload, $priority));
+
+                    return $publishes[$key]->messageId();
+                },
+            );
+        }
+
+        $bulk->open = false;
+        $failures = [];
+
+        foreach (array_chunk($publishes, self::CONFIRM_GROUP_SIZE, preserve_keys: true) as $group) {
+            $this->publishAndConfirm($group);
+            $failures += array_filter(array_map(fn (PendingPublish $publish): ?PublishException => $publish->failure, $group));
+        }
+
+        if ($failures !== []) {
+            $exception = new BulkPublishException($failures, count($publishes));
+            ExceptionReporter::report($exception);
+
+            throw $exception;
+        }
+
+        return $ids;
     }
 
     /**
@@ -341,88 +415,101 @@ final class RabbitMQQueue extends Queue implements QueueContract
         array $properties = [],
         int $delaySeconds = 0,
     ): void {
-        $message = $this->buildMessage($payload, $priority, $properties);
-        $messageId = (string) $message->get('message_id');
+        $publish = new PendingPublish(
+            $definition,
+            $exchange,
+            $routingKey,
+            $this->buildMessage($payload, $priority, $properties),
+            $delaySeconds,
+        );
+
+        $this->publishAndConfirm([$publish]);
+
+        if ($publish->failure !== null) {
+            ExceptionReporter::report($publish->failure);
+
+            throw $publish->failure;
+        }
+    }
+
+    /**
+     * Write the messages and wait until the broker answered for all of them. The result is set on each publish.
+     *
+     * @param  array<array-key, PendingPublish>  $publishes
+     */
+    private function publishAndConfirm(array $publishes): void
+    {
         $startedAt = microtime(true);
-        $returned = null;
-        $nacked = false;
-        $publishStarted = false;
+        $byMessageId = [];
+
+        foreach ($publishes as $publish) {
+            $byMessageId[$publish->messageId()] = $publish;
+        }
 
         try {
             $channel = $this->channelManager->publishChannel($this->brokerConnection);
 
             $channel->set_return_listener(
-                function (int $code, string $text, string $returnedExchange, string $returnedRoutingKey) use (&$returned): void {
-                    $returned = compact('code', 'text', 'returnedExchange', 'returnedRoutingKey');
+                function (int $code, string $text, string $exchange, string $routingKey, AMQPMessage $message) use ($byMessageId): void {
+                    $byMessageId[$message->get('message_id')]->fail("RabbitMQ returned an unroutable message: {$code} {$text}");
                 },
             );
-            $channel->set_nack_handler(function () use (&$nacked): void {
-                $nacked = true;
+            $channel->set_nack_handler(function (AMQPMessage $message) use ($byMessageId): void {
+                $byMessageId[$message->get('message_id')]->fail('RabbitMQ negatively confirmed the published message.');
+            });
+            $channel->set_ack_handler(function (AMQPMessage $message) use ($byMessageId): void {
+                $byMessageId[$message->get('message_id')]->confirmed = true;
             });
 
-            $this->setAvailableAt($message, $delaySeconds);
-            $publishStarted = true;
-            $channel->basic_publish($message, $exchange, $routingKey, $this->mandatory);
+            foreach ($publishes as $publish) {
+                $this->setAvailableAt($publish->message, $publish->delaySeconds);
+                $publish->written = true;
+                $channel->basic_publish($publish->message, $publish->exchange, $publish->routingKey, $this->mandatory);
+            }
+
             $channel->wait_for_pending_acks_returns($this->confirmTimeout);
-
-            if (is_array($returned)) {
-                throw new PublishException(
-                    "RabbitMQ returned an unroutable message: {$returned['code']} {$returned['text']}",
-                    exchange: $exchange,
-                    routingKey: $routingKey,
-                );
-            }
-
-            if ($nacked) {
-                throw new PublishException(
-                    'RabbitMQ negatively confirmed the published message.',
-                    exchange: $exchange,
-                    routingKey: $routingKey,
-                );
-            }
-
-            $this->dispatchEvent(new MessagePublished(
-                queue: $definition->logicalName,
-                physicalQueue: $definition->physicalName,
-                exchange: $exchange,
-                routingKey: $routingKey,
-                messageId: $messageId,
-                durationMilliseconds: (microtime(true) - $startedAt) * 1000,
-            ));
         } catch (AMQPTimeoutException $exception) {
-            $this->channelManager->closeChannel('publish', $this->brokerConnection);
-
-            $this->failPublish(
-                definition: $definition,
-                exchange: $exchange,
-                routingKey: $routingKey,
-                messageId: $messageId,
-                exception: new PublishException(
-                    'RabbitMQ publisher confirmation timed out. The publish result is uncertain.',
-                    exchange: $exchange,
-                    routingKey: $routingKey,
-                    previous: $exception,
-                    uncertain: $publishStarted,
-                ),
-            );
-        } catch (PublishException $exception) {
-            $this->failPublish($definition, $exchange, $routingKey, $messageId, $exception);
+            $this->failUnconfirmed($publishes, 'RabbitMQ publisher confirmation timed out. The publish result is uncertain.', $exception);
         } catch (AMQPIOException|AMQPConnectionClosedException|AMQPChannelClosedException|AMQPProtocolChannelException|AMQPRuntimeException|ConnectionException $exception) {
-            $this->channelManager->closeChannel('publish', $this->brokerConnection);
+            $this->failUnconfirmed($publishes, "RabbitMQ publish failed: {$exception->getMessage()}", $exception);
+        }
 
-            $this->failPublish(
-                definition: $definition,
-                exchange: $exchange,
-                routingKey: $routingKey,
-                messageId: $messageId,
-                exception: new PublishException(
-                    "RabbitMQ publish failed: {$exception->getMessage()}",
-                    exchange: $exchange,
-                    routingKey: $routingKey,
-                    previous: $exception,
-                    uncertain: $publishStarted,
-                ),
-            );
+        foreach ($publishes as $publish) {
+            $this->dispatchEvent($publish->failure === null
+                ? new MessagePublished(
+                    queue: $publish->definition->logicalName,
+                    physicalQueue: $publish->definition->physicalName,
+                    exchange: $publish->exchange,
+                    routingKey: $publish->routingKey,
+                    messageId: $publish->messageId(),
+                    durationMilliseconds: (microtime(true) - $startedAt) * 1000,
+                )
+                : new MessagePublishFailed(
+                    queue: $publish->definition->logicalName,
+                    physicalQueue: $publish->definition->physicalName,
+                    exchange: $publish->exchange,
+                    routingKey: $publish->routingKey,
+                    messageId: $publish->messageId(),
+                    exception: $publish->failure,
+                ));
+        }
+    }
+
+    /**
+     * @param  array<array-key, PendingPublish>  $publishes
+     */
+    private function failUnconfirmed(array $publishes, string $reason, Throwable $exception): void
+    {
+        $this->channelManager->closeChannel('publish', $this->brokerConnection);
+
+        foreach ($publishes as $publish) {
+            if (! $publish->confirmed) {
+                $publish->fail(
+                    $publish->written ? $reason : "RabbitMQ message was not published: {$exception->getMessage()}",
+                    $exception,
+                    uncertain: $publish->written,
+                );
+            }
         }
     }
 

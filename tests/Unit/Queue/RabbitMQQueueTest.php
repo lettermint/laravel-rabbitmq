@@ -9,6 +9,7 @@ use Lettermint\RabbitMQ\Connection\ConnectionManager;
 use Lettermint\RabbitMQ\Contracts\HasPriority;
 use Lettermint\RabbitMQ\Events\MessagePublished;
 use Lettermint\RabbitMQ\Events\MessagePublishFailed;
+use Lettermint\RabbitMQ\Exceptions\BulkPublishException;
 use Lettermint\RabbitMQ\Exceptions\ConnectionException;
 use Lettermint\RabbitMQ\Exceptions\PublishException;
 use Lettermint\RabbitMQ\Exceptions\UnknownBindingException;
@@ -18,6 +19,7 @@ use Lettermint\RabbitMQ\Queue\RabbitMQQueue;
 use Lettermint\RabbitMQ\Tests\Fixtures\Jobs\PriorityJob;
 use Lettermint\RabbitMQ\Tests\Fixtures\Jobs\RoutedJob;
 use Lettermint\RabbitMQ\Tests\Fixtures\Jobs\SimpleJob;
+use Mockery\MockInterface;
 use PhpAmqpLib\Exception\AMQPHeartbeatMissedException;
 use PhpAmqpLib\Exception\AMQPIOException;
 use PhpAmqpLib\Exception\AMQPTimeoutException;
@@ -79,6 +81,28 @@ beforeEach(function () {
     $this->queue->setContainer(new Container);
     $this->queue->setConnectionName('rabbitmq');
 });
+
+/**
+ * @param  Closure(list<AMQPMessage>, array<string, callable>): void  $answer  The broker's answer to the written messages.
+ */
+function captureBulkPublish(MockInterface $channel, Closure $answer): void
+{
+    $messages = [];
+    $handlers = [];
+
+    foreach (['return' => 'set_return_listener', 'nack' => 'set_nack_handler', 'ack' => 'set_ack_handler'] as $name => $method) {
+        $channel->shouldReceive($method)->andReturnUsing(function (callable $handler) use ($name, &$handlers): void {
+            $handlers[$name] = $handler;
+        });
+    }
+
+    $channel->shouldReceive('basic_publish')->andReturnUsing(function (AMQPMessage $message) use (&$messages): void {
+        $messages[] = $message;
+    });
+    $channel->shouldReceive('wait_for_pending_acks_returns')->andReturnUsing(function () use (&$messages, &$handlers, $answer): void {
+        $answer($messages, $handlers);
+    });
+}
 
 test('requires publisher confirmations and mandatory routing', function (array $publisher) {
     $config = queueTestConfig(['publisher' => $publisher]);
@@ -219,7 +243,7 @@ test('fails a returned unroutable publish and emits a failure event', function (
     $this->channel->shouldReceive('set_return_listener')
         ->once()
         ->withArgs(function (callable $listener): bool {
-            $listener(312, 'NO_ROUTE', 'test.jobs', 'default');
+            $listener(312, 'NO_ROUTE', 'test.jobs', 'default', new AMQPMessage('', ['message_id' => 'job-1']));
 
             return true;
         });
@@ -232,7 +256,7 @@ test('fails a negative publisher confirmation', function () {
     $this->channel->shouldReceive('set_nack_handler')
         ->once()
         ->withArgs(function (callable $handler): bool {
-            $handler(mockAMQPMessage());
+            $handler(new AMQPMessage('', ['message_id' => 'job-1']));
 
             return true;
         });
@@ -402,6 +426,84 @@ test('publishes an empty batch without broker work', function () {
     $this->channel->shouldNotReceive('basic_publish');
 
     expect($this->queue->pushBatch([]))->toBe([]);
+});
+
+test('bulk writes every job before it waits for the confirmations', function () {
+    $this->channel->shouldReceive('basic_publish')->times(3)->ordered();
+    $this->channel->shouldReceive('wait_for_pending_acks_returns')->once()->with(2.0)->ordered();
+    $events = Mockery::mock(Dispatcher::class);
+    $events->shouldReceive('dispatch')->times(3)->with(Mockery::type(MessagePublished::class))->ordered();
+    $queue = new RabbitMQQueue($this->channelManager, $this->registry, $events, $this->config);
+    $queue->setContainer(new Container);
+    $queue->setConnectionName('rabbitmq');
+
+    $queue->bulk([new SimpleJob, new SimpleJob, new SimpleJob], '', 'default');
+});
+
+test('bulk waits for confirmations between groups', function () {
+    $this->channel->shouldReceive('basic_publish')->times(501);
+    $this->channel->shouldReceive('wait_for_pending_acks_returns')->twice();
+
+    $this->queue->bulk(array_fill(0, 501, new SimpleJob), '', 'default');
+});
+
+test('bulk reports the jobs that the broker did not accept', function () {
+    captureBulkPublish($this->channel, function (array $messages, array $handlers): void {
+        $handlers['return'](312, 'NO_ROUTE', 'test.jobs', 'default', $messages[0]);
+        $handlers['ack']($messages[0]);
+        $handlers['nack']($messages[1]);
+        $handlers['ack']($messages[2]);
+    });
+
+    try {
+        $this->queue->bulk(['a' => new SimpleJob, 'b' => new SimpleJob, 'c' => new SimpleJob], '', 'default');
+        $this->fail('Refused jobs must not report a successful publish.');
+    } catch (BulkPublishException $exception) {
+        expect(array_keys($exception->failures))->toBe(['a', 'b'])
+            ->and($exception->failures['a']->getMessage())->toContain('unroutable')
+            ->and($exception->failures['b']->getMessage())->toContain('negatively confirmed')
+            ->and($exception->uncertain)->toBeFalse()
+            ->and($exception->getMessage())->toContain('2 of 3 jobs');
+    }
+});
+
+test('bulk keeps the confirmed jobs out of the failures after a timeout', function () {
+    captureBulkPublish($this->channel, function (array $messages, array $handlers): void {
+        $handlers['ack']($messages[0]);
+
+        throw new AMQPTimeoutException('timeout');
+    });
+    $this->channelManager->shouldReceive('closeChannel')->once()->with('publish', 'broker');
+
+    try {
+        $this->queue->bulk([new SimpleJob, new SimpleJob], '', 'default');
+        $this->fail('An unconfirmed job must not report a successful publish.');
+    } catch (BulkPublishException $exception) {
+        expect(array_keys($exception->failures))->toBe([1])
+            ->and($exception->uncertain)->toBeTrue()
+            ->and($exception->failures[1]->uncertain)->toBeTrue();
+    }
+});
+
+test('bulk separates jobs with an unknown result from jobs that were not written', function () {
+    $this->channel->shouldReceive('basic_publish')->once()->ordered();
+    $this->channel->shouldReceive('basic_publish')->once()->ordered()->andThrow(new AMQPIOException('Broken pipe'));
+    $this->channelManager->shouldReceive('closeChannel')->once()->with('publish', 'broker');
+
+    try {
+        $this->queue->bulk([new SimpleJob, new SimpleJob, new SimpleJob], '', 'default');
+        $this->fail('A broken connection must not report a successful publish.');
+    } catch (BulkPublishException $exception) {
+        expect(array_map(fn (PublishException $failure): bool => $failure->uncertain, $exception->failures))
+            ->toBe([true, true, false]);
+    }
+});
+
+test('bulk publishes nothing when a job cannot be encoded', function () {
+    $this->channel->shouldNotReceive('basic_publish');
+
+    expect(fn () => $this->queue->bulk([new SimpleJob, new RoutedJob('unknown.key')], '', 'default'))
+        ->toThrow(UnknownBindingException::class);
 });
 
 test('acknowledges and rejects deliveries', function () {

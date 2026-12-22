@@ -25,6 +25,7 @@ use Lettermint\RabbitMQ\Diagnostics\QueueProbeJob;
 use Lettermint\RabbitMQ\Events\MessagePublished;
 use Lettermint\RabbitMQ\Events\MessagePublishFailed;
 use Lettermint\RabbitMQ\Events\QueueProbeProcessed;
+use Lettermint\RabbitMQ\Exceptions\BulkPublishException;
 use Lettermint\RabbitMQ\Exceptions\PublishException;
 use Lettermint\RabbitMQ\Exceptions\SettlementException;
 use Lettermint\RabbitMQ\Monitoring\ManagementClient;
@@ -336,6 +337,56 @@ test('a final rejection reaches the quorum DLQ and can be replayed', function ()
         ->and($replayed->getReadyWaitMilliseconds())->toBe(0)
         ->and(json_decode($replayed->getRawBody(), true)['uuid'])->toBe('failed-1');
     $replayed->delete();
+});
+
+test('bulk publishes jobs in order with one wait for the confirmations', function () {
+    $published = 0;
+    Event::listen(MessagePublished::class, function () use (&$published): void {
+        $published++;
+    });
+
+    $this->queue->bulk(array_map(fn (int $number) => new QueueProbeJob("probe-{$number}", 'default', time()), range(1, 1200)), '', 'default');
+
+    expect($published)->toBe(1200);
+    waitForQueueDepth($this->channels, $this->registry->queue('default')->physicalName, 1200);
+
+    foreach (range(1, 3) as $number) {
+        $job = waitForRabbitJob($this->queue, 'default');
+        expect($job->getRawBody())->toContain("probe-{$number}\\\"");
+        $job->delete();
+    }
+});
+
+test('bulk reports every job without a route and keeps the channel usable', function () {
+    $physicalQueue = $this->registry->queue('default')->physicalName;
+    $exchange = $this->registry->queue('default')->publishExchange();
+    $this->channels->topologyChannel()->queue_unbind($physicalQueue, $exchange, 'default');
+    $jobs = ['a' => new QueueProbeJob('probe-a', 'default', time()), 'b' => new QueueProbeJob('probe-b', 'default', time())];
+
+    try {
+        $this->queue->bulk($jobs, '', 'default');
+        $this->fail('Unroutable jobs must not report a successful publish.');
+    } catch (BulkPublishException $exception) {
+        expect(array_keys($exception->failures))->toBe(['a', 'b'])
+            ->and($exception->uncertain)->toBeFalse();
+    }
+
+    $this->channels->topologyChannel()->queue_bind($physicalQueue, $exchange, 'default');
+    $this->queue->bulk($jobs, '', 'default');
+    waitForQueueDepth($this->channels, $physicalQueue, 2);
+});
+
+test('bulk jobs that wait for a database commit are published after it', function () {
+    config()->set('database.connections.testing', ['driver' => 'sqlite', 'database' => ':memory:']);
+    config()->set('database.default', 'testing');
+    $job = (new QueueProbeJob('probe-1', 'default', time()))->afterCommit();
+
+    DB::transaction(function () use ($job): void {
+        $this->queue->bulk([$job], '', 'default');
+        expect($this->queue->size('default'))->toBe(0);
+    });
+
+    waitForQueueDepth($this->channels, $this->registry->queue('default')->physicalName, 1);
 });
 
 test('mandatory routing reports a deleted route as a publish failure', function () {
