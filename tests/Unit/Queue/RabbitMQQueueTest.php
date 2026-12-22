@@ -104,6 +104,23 @@ function captureBulkPublish(MockInterface $channel, Closure $answer): void
     });
 }
 
+test('the channel handlers ignore messages from other publishers', function (array $properties) {
+    $handlers = [];
+    captureBulkPublish($this->channel, function (array $messages, array $captured) use (&$handlers): void {
+        $handlers = $captured;
+        $captured['ack']($messages[0]);
+    });
+    $this->queue->pushRaw('{"uuid":"job-1"}', 'default');
+
+    $foreign = new AMQPMessage('{}', $properties);
+    $handlers['ack']($foreign);
+    $handlers['nack']($foreign);
+    $handlers['return'](312, 'NO_ROUTE', '', 'reply-queue', $foreign);
+})->with([
+    'without a message ID' => [[]],
+    'with an unknown message ID' => [['message_id' => 'other']],
+])->throwsNoExceptions();
+
 test('requires publisher confirmations and mandatory routing', function (array $publisher) {
     $config = queueTestConfig(['publisher' => $publisher]);
 
