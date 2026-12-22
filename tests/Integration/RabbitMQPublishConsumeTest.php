@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Contracts\Foundation\MaintenanceMode;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Queue\Events\JobFailed;
 use Illuminate\Queue\Events\Looping;
 use Illuminate\Queue\QueueManager;
 use Illuminate\Queue\WorkerOptions;
@@ -191,6 +192,28 @@ test('the driver publishes with confirms and processes a Laravel job', function 
         'RabbitMQ job processing',
         Mockery::on(fn (array $context): bool => $context['ready_wait_ms'] === 1250),
     )->once();
+});
+
+test('a probe replies on a channel that published a job before', function () {
+    $failure = null;
+    Event::listen(JobFailed::class, function (JobFailed $event) use (&$failure): void {
+        $failure = $event->exception;
+    });
+    $replies = $this->queue->getChannelManager()->channel('probe-replies', 'default');
+    [$replyQueue] = $replies->queue_declare('', false, false, true, true);
+    $this->queue->push(new QueueProbeJob('probe-1', 'default', time(), $replyQueue), '', 'default');
+
+    app(RabbitMQWorker::class)->processMessage(
+        waitForRabbitJob($this->queue, 'default'),
+        'rabbitmq-integration',
+        new WorkerOptions(maxTries: 1, timeout: 30),
+    );
+
+    $reply = $replies->basic_get($replyQueue, true);
+    expect($failure)->toBeNull()
+        ->and($reply)->not->toBeNull()
+        ->and(json_decode($reply->getBody(), true))->toBe(['probe_id' => 'probe-1', 'queue' => 'default'])
+        ->and($this->queue->size('default'))->toBe(0);
 });
 
 test('a delayed publish uses a TTL queue and returns to the main route', function () {

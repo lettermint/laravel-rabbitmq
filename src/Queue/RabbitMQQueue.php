@@ -446,19 +446,28 @@ final class RabbitMQQueue extends Queue implements QueueContract
             $byMessageId[$publish->messageId()] = $publish;
         }
 
+        // The handlers stay on the shared channel, so they also see messages that other code publishes there later.
+        $find = static fn (AMQPMessage $message): ?PendingPublish => $message->has('message_id')
+            ? $byMessageId[$message->get('message_id')] ?? null
+            : null;
+
         try {
             $channel = $this->channelManager->publishChannel($this->brokerConnection);
 
             $channel->set_return_listener(
-                function (int $code, string $text, string $exchange, string $routingKey, AMQPMessage $message) use ($byMessageId): void {
-                    $byMessageId[$message->get('message_id')]->fail("RabbitMQ returned an unroutable message: {$code} {$text}");
+                function (int $code, string $text, string $exchange, string $routingKey, AMQPMessage $message) use ($find): void {
+                    $find($message)?->fail("RabbitMQ returned an unroutable message: {$code} {$text}");
                 },
             );
-            $channel->set_nack_handler(function (AMQPMessage $message) use ($byMessageId): void {
-                $byMessageId[$message->get('message_id')]->fail('RabbitMQ negatively confirmed the published message.');
+            $channel->set_nack_handler(function (AMQPMessage $message) use ($find): void {
+                $find($message)?->fail('RabbitMQ negatively confirmed the published message.');
             });
-            $channel->set_ack_handler(function (AMQPMessage $message) use ($byMessageId): void {
-                $byMessageId[$message->get('message_id')]->confirmed = true;
+            $channel->set_ack_handler(function (AMQPMessage $message) use ($find): void {
+                $publish = $find($message);
+
+                if ($publish !== null) {
+                    $publish->confirmed = true;
+                }
             });
 
             foreach ($publishes as $publish) {

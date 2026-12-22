@@ -4,6 +4,7 @@ This file records notable changes. The project uses [Semantic Versioning](https:
 
 ## Unreleased
 
+- Fix `rabbitmq:probe` jobs that fail with `No "message_id" property` when the worker published a job before.
 - Confirm the jobs of `Queue::bulk()`, `Bus::batch()` and `pushBatch()` together instead of one by one. A failed job no longer stops the jobs after it. Failures are reported per job in one `BulkPublishException`.
 - Report a timeout while a channel is opened as a `ConnectionException`, like other connection failures.
 - Keep consumers running when the queue restart marker can't be read from the cache, for example during a Redis failover. Previously the error stopped the consumer process.
