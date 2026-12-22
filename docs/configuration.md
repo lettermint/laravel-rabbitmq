@@ -134,4 +134,32 @@ The routing key is stored in the Laravel payload. A release or dead-letter repla
 
 Publisher confirmations and mandatory routing cannot be disabled. The package treats a returned message, a negative confirmation, and a confirmation timeout as a dispatch failure. A timeout has an uncertain result: RabbitMQ can have the message even though the dispatch call failed. The application must use an idempotency key when it retries such a dispatch.
 
-`pushBatch()` publishes and confirms messages in order. It is not an atomic operation. A later publish can fail after earlier messages were confirmed.
+### Publish many jobs
+
+`Queue::bulk()` writes all messages first and then waits for their confirmations together, in groups of 500. This is faster than one dispatch per job, because each dispatch waits for its own confirmation. `Bus::batch()` uses `bulk()` too.
+
+```php
+use Illuminate\Support\Facades\Queue;
+
+Queue::connection('rabbitmq')->bulk($jobs, queue: 'events');
+```
+
+A bulk publish is not atomic. When RabbitMQ does not confirm every job, the driver still publishes the others and then throws a `BulkPublishException`. Its `failures` property has one `PublishException` per failed job, with the same key as in `$jobs`:
+
+```php
+use Lettermint\RabbitMQ\Exceptions\BulkPublishException;
+
+try {
+    Queue::connection('rabbitmq')->bulk($jobs, queue: 'events');
+} catch (BulkPublishException $exception) {
+    $failedJobs = array_intersect_key($jobs, $exception->failures);
+}
+```
+
+Retry only the failed jobs. A failure with `uncertain` set to `true` can still have reached RabbitMQ, so those jobs must be idempotent.
+
+- Laravel dispatches `JobQueued` before RabbitMQ confirms the job. Listen to `MessagePublished` and `MessagePublishFailed` for the confirmed result.
+- Jobs that wait for an open database transaction are published one by one after the commit. Their failures are not part of the `BulkPublishException`.
+- `bulk()` ignores the `delay` of a job. Use `later()` for delayed jobs.
+
+`pushBatch()` publishes in the same way and returns the job IDs.

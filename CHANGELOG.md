@@ -4,6 +4,7 @@ This file records notable changes. The project uses [Semantic Versioning](https:
 
 ## Unreleased
 
+- Confirm the jobs of `Queue::bulk()`, `Bus::batch()` and `pushBatch()` together instead of one by one. A failed job no longer stops the jobs after it. Failures are reported per job in one `BulkPublishException`.
 - Keep consumers running when the queue restart marker can't be read from the cache, for example during a Redis failover. Previously the error stopped the consumer process.
 - Add optional, bounded batch consumption with typed per-item outcomes and individual broker settlement.
 - Isolate consumer tests from shared test-process memory and verify memory-limit shutdown.
