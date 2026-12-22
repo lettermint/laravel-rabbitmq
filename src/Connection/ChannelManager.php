@@ -8,9 +8,7 @@ use Lettermint\RabbitMQ\Exceptions\ConnectionException;
 use Lettermint\RabbitMQ\Support\ExceptionReporter;
 use PhpAmqpLib\Channel\AMQPChannel;
 use PhpAmqpLib\Connection\AbstractConnection;
-use PhpAmqpLib\Exception\AMQPConnectionClosedException;
-use PhpAmqpLib\Exception\AMQPIOException;
-use PhpAmqpLib\Exception\AMQPRuntimeException;
+use PhpAmqpLib\Exception\AMQPExceptionInterface;
 use Throwable;
 
 /**
@@ -77,7 +75,7 @@ class ChannelManager
             $amqpConnection = $this->connectionManager->connection($connection);
 
             return $amqpConnection->channel();
-        } catch (AMQPIOException|AMQPConnectionClosedException|AMQPRuntimeException $e) {
+        } catch (AMQPExceptionInterface $e) {
             throw new ConnectionException(
                 'Failed to create RabbitMQ channel: '.$e->getMessage(),
                 previous: $e
